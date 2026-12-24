@@ -1,0 +1,171 @@
+package com.hsbc.joc.outbound.worker;
+
+// Use the same three Camunda imports as SfeFileNetWorker
+import com.hsbc.joc.outbound.client.SfeEmailClient;
+import com.hsbc.joc.outbound.client.SfeFileNetClient;
+import com.hsbc.joc.outbound.parser.DealIdMatchException;
+import com.hsbc.joc.outbound.parser.SfeExcelUpdater;
+import com.hsbc.joc.outbound.parser.SfeRecordMapper;
+import io.camunda.client.annotation.JobWorker;
+import io.camunda.client.api.response.ActivatedJob;
+import io.camunda.client.api.worker.JobClient;
+import java.io.IOException;
+import java.net.URISyntaxException;
+import java.util.List;
+import java.util.Map;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+/**
+ * Fills the Deal IDs into the original Excel and emails it back to the sender.
+ * Service task placed after "Email Body" on the success path.
+ */
+@Component
+@ConditionalOnProperty(name = "outbound.sfe.enabled", havingValue = "true")
+public class UpdateDealIdExcelWorker {
+
+    // TODO use the original file name once we know which variable holds it
+    private static final String FILE_NAME = "SFE_Deal_IDs.xlsx";
+
+    private final SfeFileNetClient fileNetClient;
+    private final SfeEmailClient emailClient;
+    private final SfeExcelUpdater updater = new SfeExcelUpdater();
+
+    public UpdateDealIdExcelWorker(SfeFileNetClient fileNetClient, SfeEmailClient emailClient) {
+        this.fileNetClient = fileNetClient;
+        this.emailClient = emailClient;
+    }
+
+    @JobWorker(type = "sfe-update-deal-id-excel", autoComplete = false,
+            fetchVariables = {"sfeRespRecords", "filenetGuid", "emailPayload", "internalEmailRequest"})
+    public void handle(JobClient client, ActivatedJob job) throws IOException, URISyntaxException {
+        Map<String, Object> vars = job.getVariablesAsMap();
+        if (!(vars.get("emailPayload") instanceof Map<?, ?> email)) {
+            throw new IllegalArgumentException("emailPayload is missing");
+        }
+        String to = required(email, "fromAddress").toString();   // reply to the sender
+        String from = required(email, "toAddress").toString();
+        String subject = "Re: " + required(email, "subject");
+        Object body = required(vars, "internalEmailRequest");
+        String documentId = required(vars, "filenetGuid").toString();
+
+        byte[] updated;
+        try {
+            byte[] original = fileNetClient.retrieve(documentId, job.getTenantId());
+            updated = updater.update(original, SfeRecordMapper.toTxns(vars.get("sfeRespRecords")));
+        } catch (DealIdMatchException e) {
+            // Bad data: raise an incident straight away, no email goes out
+            client.newFailCommand(job.getKey()).retries(0).errorMessage(e.getMessage()).send().join();
+            return;
+        }
+        // Any other exception (FileNet or GTU down) is retried by the SDK.
+        emailClient.send(to, from, subject, body, FILE_NAME, updated, job.getTenantId());
+        client.newCompleteCommand(job.getKey()).variables(Map.of("dealIdEmailSent", true)).send().join();
+    }
+
+    private static Object required(Map<?, ?> map, String key) {
+        Object value = map.get(key);
+        if (value == null || value.toString().isBlank()) {
+            throw new IllegalArgumentException(key + " is missing");
+        }
+        return value;
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+=================================
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+package com.hsbc.joc.outbound.client;
+
+// Copy the imports of ApiRequestUtil, RestConnectorAll and APIDetails from SfeFileNetClient
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.URISyntaxException;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.stereotype.Component;
+
+/** Sends an email with one Excel attachment through the GTU email API. */
+@Component
+@ConditionalOnProperty(name = "outbound.sfe.enabled", havingValue = "true")
+public class SfeEmailClient {
+    private static final String XLSX =
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    private final ObjectMapper objectMapper;
+    private final ApiRequestUtil apiRequestUtil;
+    private final RestConnectorAll restConnector;
+    private final String apiGroup;
+    private final String apiName;
+    private final String journey;
+
+    public SfeEmailClient(ObjectMapper objectMapper, ApiRequestUtil apiRequestUtil,
+                          RestConnectorAll restConnector,
+                          @Value("${outbound.sfe.email.api-group:}") String apiGroup,
+                          @Value("${outbound.sfe.email.api-name:}") String apiName,
+                          @Value("${outbound.sfe.email.journey:US_JOC}") String journey) {
+        this.objectMapper = objectMapper;
+        this.apiRequestUtil = apiRequestUtil;
+        this.restConnector = restConnector;
+        this.apiGroup = apiGroup;
+        this.apiName = apiName;
+        this.journey = journey;
+    }
+
+    /** body is passed on exactly as the process has it, like the REST connector task does. */
+    public void send(String to, String from, String subject, Object body,
+                     String fileName, byte[] file, String tenantId)
+            throws IOException, URISyntaxException {
+        if (apiGroup.isBlank() || apiName.isBlank()) {
+            throw new IllegalStateException("GTU email api-group and api-name must be configured");
+        }
+        Map<String, Object> variables = Map.of("pattern", "preDefined",
+                "apiGroup", apiGroup, "apiName", apiName);
+        APIDetails details = apiRequestUtil.buildApiDetailsFromVariables(variables, new APIDetails(), tenantId);
+        if (details == null || details.isSkipExecution() || !HttpMethod.POST.equals(details.getHttpMethod())) {
+            throw new IllegalStateException("A GTU email POST API configuration is required for this tenant");
+        }
+        JsonNode request = objectMapper.valueToTree(Map.of(
+                "to", to, "from", from, "subject", subject, "body", body, "journey", journey,
+                "attachments", List.of(Map.of(
+                        "fileName", fileName,
+                        "contentType", XLSX,
+                        "content", Base64.getEncoder().encodeToString(file)))));
+        Object result = restConnector.getAPIResponse(details, request, variables);
+        if (!(result instanceof ResponseEntity<?> response) || !response.getStatusCode().is2xxSuccessful()) {
+            throw new IllegalStateException("GTU email failed or returned an invalid response");
+        }
+    }
+}
